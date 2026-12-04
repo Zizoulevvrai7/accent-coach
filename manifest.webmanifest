@@ -1,0 +1,13 @@
+{
+  "name": "Accent Coach: British English",
+  "short_name": "Accent Coach",
+  "start_url": "./#home",
+  "display": "standalone",
+  "background_color": "#fbfaf7",
+  "theme_color": "#0f3d33",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

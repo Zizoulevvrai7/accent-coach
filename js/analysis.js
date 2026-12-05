@@ -1,11 +1,12 @@
 import { LEX, phonemes, SKILLS, SKILL, FILLERS, FUNCTION_WORDS } from './content.js';
+import { DESCRIBE, RHOTIC } from './aligner.js';
 
 const clean = w => (w || '').toLowerCase().replace(/[’']s$/, '').replace(/[^a-z']/g, '');
 const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
 const clamp = (x, a = 0, b = 100) => Math.max(a, Math.min(b, x));
 
 // Turn Azure segments into one attempt with labelled sounds and timing measures.
-export function analyse({ segments, seconds, reference = '', acoustic = null, kind = 'scripted' }) {
+export function analyse({ segments, seconds, reference = '', acoustic = null, kind = 'scripted', engine = 'azure' }) {
   const words = [];
   const seg = { acc: [], flu: [], comp: [], n: [] };
   const pauses = { long: 0, midPhrase: 0, atPunct: 0, list: [] };
@@ -25,7 +26,7 @@ export function analyse({ segments, seconds, reference = '', acoustic = null, ki
         acc: w.PronunciationAssessment ? w.PronunciationAssessment.AccuracyScore : null,
         err: w.PronunciationAssessment ? w.PronunciationAssessment.ErrorType : 'None',
         off: (w.Offset || 0) / 1e7, dur: (w.Duration || 0) / 1e7,
-        ph: az.map((p, k) => ({ p: labelled ? exp[k] : (p.Phoneme || null), acc: p.PronunciationAssessment ? p.PronunciationAssessment.AccuracyScore : null })),
+        ph: az.map((p, k) => ({ p: labelled ? exp[k] : (p.Phoneme || null), acc: p.PronunciationAssessment ? p.PronunciationAssessment.AccuracyScore : null, heard: p.Heard || null })),
         labelled,
         endsPhrase: /[.,;:?!]$/.test(display[i] || '')
       });
@@ -78,7 +79,9 @@ export function analyse({ segments, seconds, reference = '', acoustic = null, ki
   return {
     kind, text, seconds, reference, words, wpm, pauses, fillers, hedges, rhythmRatio, missing,
     accuracy: azureAcc ?? mean(accValues), fluency: w8(seg.flu),
-    completeness: reference ? 100 * (1 - missing.length / Math.max(1, reference.split(/\s+/).filter(Boolean).length)) : w8(seg.comp),
+    engine,
+    completeness: reference && engine === 'local' ? (() => { const sc = words.filter(w => w.acc != null); return sc.length ? 100 * sc.filter(w => w.acc >= 25).length / sc.length : null; })()
+      : reference ? 100 * (1 - missing.length / Math.max(1, reference.split(/\s+/).filter(Boolean).length)) : w8(seg.comp),
     intelligible: accValues.length ? 100 * accValues.filter(a => a >= 60).length / accValues.length : null,
     acoustic
   };
@@ -141,17 +144,18 @@ export function rubric(attempts) {
   const targets = Object.values(ev).flat().filter(x => x != null);
   const consistency = targets.length >= 8 ? 100 * targets.filter(x => x >= 75).length / targets.length : null;
   const pauses = A.reduce((s, a) => s + a.pauses.midPhrase, 0);
+  const local = A.some(a => a.engine === 'local');
   const wpms = A.map(a => a.wpm).filter(Boolean);
 
   const c = [
     { id: 'pron', name: 'Pronunciation', max: 25, v: acc,
-      basis: acc == null ? 'No scored speech yet.' : `Measured: average sound accuracy ${r(acc)}/100 from the British English engine, across ${A.reduce((s, a) => s + nw(a), 0)} words.` },
+      basis: acc == null ? 'No scored speech yet.' : `Measured: average sound accuracy ${r(acc)}/100 ${local ? 'from the on-device phoneme recogniser, compared with British pronunciations' : 'from the British English engine'}, across ${A.reduce((s, a) => s + nw(a), 0)} words.` },
     { id: 'rhythm', name: 'Rhythm and intonation', max: 20, v: ri.length ? mean(ri) : null,
       basis: ri.length ? `Estimated, not measured: ${rhythm != null ? `small grammar words lasted ${Math.round(mean(ratios) * 100)}% of a stressed syllable (natural British speech is roughly 50 to 65%)` : 'word timing not available'}; ${pitch != null ? `pitch movement ${mean(sds).toFixed(1)} semitones (below 2 sounds flat, 3 to 5 is typical)` : 'pitch could not be tracked'}. The engine does not score British intonation, so treat this as a rough guide.` : 'Not enough speech to estimate rhythm or pitch.' },
     { id: 'flu', name: 'Fluency', max: 20, v: flu,
-      basis: flu == null ? 'Not available.' : `Measured: engine fluency ${r(flu)}/100 (timing and silent gaps).${wpms.length ? ` Pace ${Math.round(mean(wpms))} words per minute.` : ''} ${pauses} pause${pauses === 1 ? '' : 's'} longer than 0.6 s in the middle of a phrase.` },
+      basis: flu == null ? 'Not available.' : `${local ? 'Estimated by the app' : 'Measured'}: fluency ${r(flu)}/100 (${local ? 'share of the time you were speaking rather than pausing' : 'timing and silent gaps'}).${wpms.length ? ` Pace ${Math.round(mean(wpms))} words per minute.` : ''} ${pauses} pause${pauses === 1 ? '' : 's'} longer than 0.6 s in the middle of a phrase.` },
     { id: 'clar', name: 'Clarity and intelligibility', max: 20, v: [comp, intel].filter(x => x != null).length ? mean([comp, intel].filter(x => x != null)) : null,
-      basis: `Measured: ${intel != null ? `${r(intel)}% of your words were recognised and scored 60 or above` : ''}${comp != null ? `; ${r(comp)}% of the reading text was recognised` : ''}. This is what a listener would most likely understand without effort.` },
+      basis: `Measured: ${intel != null ? `${r(intel)}% of your ${local ? 'scored ' : ''}words were recognised and scored 60 or above` : ''}${comp != null ? `; ${r(comp)}% of the reading text was ${local ? 'clearly produced' : 'recognised'}` : ''}. This is what a listener would most likely understand without effort.` },
     { id: 'cons', name: 'Accent consistency', max: 15, v: consistency,
       basis: consistency == null ? 'Not enough target British sounds yet (needs at least 8).' : `Measured: ${r(consistency)}% of ${targets.length} target British sounds scored 75 or above, so you produce them reliably, not only sometimes.` }
   ];
@@ -183,7 +187,7 @@ export function feedback(att, focus) {
       const sk = worst && SKILLS.find(s => s.target && s.target.includes(worst.p) && s.measured !== 'estimate');
       items.push({
         score: Math.min(w.acc, worst ? worst.acc : 100), word: w.w,
-        text: worst && worst.p ? `"${w.raw}" ${w.ipa ? '/' + w.ipa + '/' : ''}: the /${worst.p}/ sound scored ${r(worst.acc)}.` : `"${w.raw}" scored ${r(w.acc)}. The engine cannot say which sound in this word was off.`,
+        text: worst && worst.p ? `"${w.raw}" ${w.ipa ? '/' + w.ipa + '/' : ''}: the /${worst.p}/ sound scored ${r(worst.acc)}${worst.heard ? `; it sounded like ${DESCRIBE[worst.heard] || '[' + worst.heard + ']'}` : ''}.${worst.heard && /ɚ|ɹ$/.test(worst.heard) && worst.heard.length > 1 || worst.heard === 'ɚ' ? ' In British English this R is silent.' : ''}` : `"${w.raw}" scored ${r(w.acc)}. The engine cannot say which sound in this word was off.`,
         skill: sk ? sk.id : null
       });
     }

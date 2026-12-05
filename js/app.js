@@ -13,7 +13,7 @@ const today = () => new Date().toLocaleDateString(undefined, { day: 'numeric', m
 
 function applySettings() {
   const d = store.get();
-  speech.configure({ key: d.azure.key, region: d.azure.region, voice: d.settings.voice });
+  speech.configure({ key: d.azure.key, region: d.azure.region, voice: d.settings.voice, engine: d.settings.engine || 'auto', size: d.settings.size || 'accurate' });
   $('#sync').textContent = store.syncState.msg;
   $('#sync').className = 'sync ' + (store.syncState.ok === false ? 'bad' : store.syncState.ok ? 'ok' : '');
 }
@@ -43,9 +43,11 @@ function recorder(el, { reference = '', maxSec = 60, kind = 'scripted', prompt =
     btn.disabled = true; btn.classList.remove('on'); $('.t', btn).textContent = 'Analysing…';
     try {
       const out = await s.stop();
+      $('.t', btn).textContent = 'Analysing…';
+      if (out.engine === 'local' && !store.local().modelsReady) store.setLocal({ modelsReady: true });
       if (!out.segments.length) throw new Error('No speech was recognised. Check your microphone and speak a little louder.');
       const acoustic = await speech.acoustics(out.blob);
-      const att = analyse({ segments: out.segments, seconds: out.seconds, reference, acoustic, kind });
+      const att = analyse({ segments: out.segments, seconds: out.seconds, reference, acoustic, kind, engine: out.engine });
       att.audio = out.blob ? URL.createObjectURL(out.blob) : null;
       $('.rec', el).hidden = true;
       onDone(att);
@@ -55,11 +57,14 @@ function recorder(el, { reference = '', maxSec = 60, kind = 'scripted', prompt =
   };
   btn.addEventListener('click', async () => {
     if (session) return finish();
-    if (!speech.ready()) { toast('Add your Azure key in Settings first.'); location.hash = 'settings'; return; }
+    if (!speech.ready()) { toast('This browser cannot record and analyse speech. Try Safari or Chrome.'); return; }
     speech.stopVoice();
     btn.disabled = true; $('.t', btn).textContent = 'Starting…';
     try {
-      session = await speech.record({ reference, onPartial: t => { live.textContent = t; }, onLevel: v => { bar.style.width = Math.min(100, v * 400) + '%'; } });
+      const local = speech.engine() === 'local';
+      session = await speech.record({ reference, onPartial: t => { live.textContent = t; }, onLevel: v => { bar.style.width = Math.min(100, v * 400) + '%'; },
+        onStatus: m => { if (m.type === 'progress') $('.t', btn).textContent = `Downloading speech models ${Math.round(m.loaded / m.total * 100)}%`; else $('.t', btn).textContent = 'Analysing on your device…'; } });
+      if (local) live.textContent = 'Recording… your words are analysed after you tap Stop.';
       btn.disabled = false; btn.classList.add('on'); $('.t', btn).textContent = 'Stop';
       const t0 = Date.now();
       timer = setInterval(() => {
@@ -84,7 +89,7 @@ function bindWords(el, att) {
     const w = att.words[+b.dataset.i]; const d = $('.wdetail', el);
     d.hidden = false;
     const ph = w.ph.length ? (w.labelled || w.ph.some(p => p.p)
-      ? `<div class="phs">${w.ph.map(p => `<span class="ph ${tone(p.acc)}"><b>${esc(p.p || '?')}</b>${R(p.acc)}</span>`).join('')}</div>`
+      ? `<div class="phs">${w.ph.map(p => `<span class="ph ${tone(p.acc)}"><b>${esc(p.p || '?')}</b>${R(p.acc)}${p.heard ? `<small>heard ${esc(p.heard)}</small>` : ''}</span>`).join('')}</div>`
       : `<p class="muted">Sound scores: ${w.ph.map(p => R(p.acc)).join(' · ')}. This word is not in the app's British dictionary, so the sounds can't be named.</p>`) : '';
     d.innerHTML = `<p><b>${esc(w.raw)}</b> ${w.ipa ? `<span class="ipa">/${esc(w.ipa)}/</span>` : ''} · word score ${R(w.acc)}${w.err && w.err !== 'None' ? ' · ' + esc(w.err) : ''}</p>${ph}`;
     d.appendChild(modelButtons(w.raw));
@@ -102,7 +107,7 @@ function attemptHtml(att, { focus, showScores = true } = {}) {
     </div>` : ''}
     ${wordsHtml(att)}
     <p class="hint">Tap a word to see its sounds. Green is 80 or more, amber 60 to 79, red below 60.</p>
-    ${fb.length ? `<div class="fix"><h4>Fix ${fb.length === 1 ? 'this' : 'these two'} first</h4>${fb.map(f => `<p>${esc(f.text)}${f.skill ? ` <span class="muted">${esc(SKILL[f.skill].how.split('. ').slice(0, 2).join('. '))}.</span>` : ''}</p>`).join('')}</div>` : (att.accuracy >= 80 ? `<div class="fix ok"><p>No sound scored below 60 here. That is a measured result, not a compliment.</p></div>` : '')}
+    ${fb.length ? `<div class="fix"><h4>Fix ${fb.length === 1 ? 'this' : 'these two'} first</h4>${fb.map(f => `<p>${esc(f.text)}${f.skill ? ` <span class="muted">${esc(SKILL[f.skill].how.split('. ').slice(0, 2).join('. ').replace(/\.$/, ''))}.</span>` : ''}</p>`).join('')}</div>` : (att.accuracy >= 80 ? `<div class="fix ok"><p>No sound scored below 60 here. That is a measured result, not a compliment.</p></div>` : '')}
     ${att.missing && att.missing.length ? `<p class="muted">Not recognised from the text: ${esc(att.missing.slice(0, 12).join(', '))}${att.missing.length > 12 ? '…' : ''}</p>` : ''}
     ${att.pauses.midPhrase ? `<p class="muted">${att.pauses.midPhrase} hesitation${att.pauses.midPhrase > 1 ? 's' : ''} in the middle of a phrase (after ${esc(att.pauses.list.slice(0, 3).map(p => '"' + p.after + '"').join(', '))}).</p>` : ''}
     ${ac && ac.pitchSd != null ? `<p class="muted">Pitch movement ${ac.pitchSd.toFixed(1)} semitones (estimate; under 2 sounds flat).</p>` : ''}
@@ -123,7 +128,7 @@ function rubricHtml(rb) {
 }
 
 function reportText(s) {
-  const lines = [`Accent coaching report, ${new Date(s.t).toLocaleString()} (${s.kind}${s.minutes ? ', ' + s.minutes + ' min' : ''})`, 'Target accent: modern Standard British English. Native language: Egyptian Arabic; also speaks French.', ''];
+  const lines = [`Accent coaching report, ${new Date(s.t).toLocaleString()} (${s.kind}${s.minutes ? ', ' + s.minutes + ' min' : ''})`, 'Target accent: modern Standard British English. Native language: Egyptian Arabic; also speaks French.', `Scoring engine: ${s.engine === 'local' ? 'on-device phoneme recogniser (wav2vec2 espeak), compared with British pronunciations' : 'Azure pronunciation assessment, en-GB'}.`, ''];
   if (s.rubric) { lines.push(`Indicative score: ${s.rubric.total}/100`); for (const c of s.rubric.criteria) lines.push(`- ${c.name}: ${c.pts ?? 'n/a'}/${c.max}. ${c.basis}`); lines.push(''); }
   const sk = Object.entries(s.skills || {}).sort((a, b) => a[1].mean - b[1].mean);
   if (sk.length) { lines.push('Measured target sounds (average score, number of instances):'); sk.forEach(([id, v]) => lines.push(`- ${SKILL[id] ? SKILL[id].name : id}: ${v.mean} (${v.n})`)); lines.push(''); }
@@ -154,7 +159,7 @@ views.home = () => {
     <div>
       <h1>${assessed ? 'Today’s training' : 'Start with your accent assessment'}</h1>
       <p class="lead">${assessed ? `Focus: ${areas.length ? esc(areas.slice(0, mins <= 5 ? 1 : mins <= 12 ? 2 : 3).map(a => SKILL[a.id].short).join(', ')) : 'your next British sounds'}. One exercise at a time; you move on when the score shows real progress.` : 'About five minutes: speak freely about yourself, then read a short passage. The coach measures your sounds, finds your five most important areas, and builds your programme from them.'}</p>
-      ${!speech.ready() ? `<p class="warn">First add your free Azure key in <a href="#settings">Settings</a>.</p>` : ''}
+      ${speech.engine() === 'local' && !store.local().modelsReady ? `<p class="warn">The free on-device engine downloads its speech models once (about 400 MB), so use Wi-Fi for your first recording. You can download them now in <a href="#settings">Settings</a>.</p>` : ''}
       <div class="row">
         ${assessed ? `<div class="len"><button class="ghost" id="mdown">−</button><span><b id="mins">${mins}</b> min</span><button class="ghost" id="mup">+</button></div>
         <a class="btn" href="#session">Start session</a>` : `<a class="btn" href="#assess">Start assessment</a>`}
@@ -200,7 +205,7 @@ views.assess = () => {
     const measuredAreas = Object.entries(st).filter(([id, s]) => s.n >= 2 && s.mean < 85).sort((a, b) => a[1].mean - b[1].mean).slice(0, 5);
     const rWords = []; atts.forEach(a => a.words.forEach(w => { if (w.labelled) w.ph.forEach(p => { if (p.p === 'r') rWords.push({ w: w.raw, acc: p.acc }); }); }));
     const sum = summariseForStorage(atts);
-    const sess = { id: uid(), t: Date.now(), kind: 'assessment', rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: atts.map(a => a.text) };
+    const sess = { id: uid(), t: Date.now(), kind: 'assessment', rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: atts.map(a => a.text), engine: speech.engine() };
     await saveSession(sess);
     const filler = ['linking', 'stress', 'intonation'].filter(id => !measuredAreas.find(a => a[0] === id));
     const rMean = rWords.length ? rWords.reduce((a, b) => a + b.acc, 0) / rWords.length : null;
@@ -246,7 +251,7 @@ function buildQueue(skillIds, recurring, minutes) {
 
 views.session = (focusOverride) => {
   const d = store.get();
-  if (!speech.ready()) { location.hash = 'settings'; toast('Add your Azure key first.'); return; }
+  if (!speech.ready()) { toast('This browser cannot record and analyse speech. Try Safari or Chrome.'); return; }
   const minutes = d.settings.minutes || 10;
   const { stats, recurring } = sessionStats(d.sessions);
   const nSk = minutes <= 5 ? 1 : minutes <= 12 ? 2 : 3;
@@ -308,7 +313,7 @@ views.session = (focusOverride) => {
     if (!atts.length) { location.hash = 'home'; return; }
     const rb = rubric(atts);
     const sum = summariseForStorage(atts);
-    const sess = { id: uid(), t: Date.now(), kind: 'session', minutes, focus, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, self: selfR, transcripts: atts.filter(a => a.kind === 'free').map(a => a.text) };
+    const sess = { id: uid(), t: Date.now(), kind: 'session', minutes, focus, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, self: selfR, transcripts: atts.filter(a => a.kind === 'free').map(a => a.text), engine: speech.engine() };
     await saveSession(sess);
     const prev = sessionStats(store.get().sessions.filter(s => s.id !== sess.id)).stats;
     main.innerHTML = `<p class="crumb">Session complete · ${minutes} min</p><h1>Session results</h1>
@@ -383,7 +388,7 @@ async function presResult(att, t, script, mins) {
   const ac = att.acoustic || {};
   const termsLow = att.words.filter(w => t.terms.some(x => x.toLowerCase().split(' ').includes(w.w)) && w.acc != null && w.acc < 75);
   const sum = summariseForStorage([att]);
-  const sess = { id: uid(), t: Date.now(), kind: 'presentation', topic: t.title, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: [att.text] };
+  const sess = { id: uid(), t: Date.now(), kind: 'presentation', topic: t.title, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: [att.text], engine: speech.engine() };
   await saveSession(sess);
   $('#res').innerHTML = `<h3>Delivery</h3><table class="rb"><tbody>
     <tr><th>Length</th><td class="num">${Math.floor(att.seconds / 60)}:${String(Math.round(att.seconds % 60)).padStart(2, '0')} of ${mins}:00</td></tr>
@@ -413,7 +418,7 @@ function askOne(el, q, more) {
   $('#mbq').appendChild(modelButtons(q));
   cleanup = recorder($('#recq'), { kind: 'free', maxSec: 100, prompt: 'Answer', onDone: async att => {
     const sum = summariseForStorage([att]); const rb = rubric([att]);
-    await saveSession({ id: uid(), t: Date.now(), kind: 'conversation', topic: q, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: [att.text] });
+    await saveSession({ id: uid(), t: Date.now(), kind: 'conversation', topic: q, rubric: { total: rb.total, criteria: rb.criteria.map(({ id, name, max, pts, basis }) => ({ id, name, max, pts, basis })) }, ...sum, transcripts: [att.text], engine: speech.engine() });
     $('#resq').innerHTML = attemptHtml(att) + `<div class="row">${more ? '<button class="btn" id="nq">Next question</button>' : ''}</div>`;
     bindWords($('#resq'), att);
     $('#nq') && $('#nq').addEventListener('click', () => conversation(el));
@@ -490,20 +495,45 @@ views.progress = () => {
 views.settings = () => {
   const d = store.get(); const l = store.local();
   const voices = [['en-GB-SoniaNeural', 'Sonia (female)'], ['en-GB-RyanNeural', 'Ryan (male)'], ['en-GB-LibbyNeural', 'Libby (female)'], ['en-GB-ThomasNeural', 'Thomas (male)'], ['en-GB-OliviaNeural', 'Olivia (female)'], ['en-GB-AlfieNeural', 'Alfie (male)']];
+  const eng = d.settings.engine || 'auto', size = d.settings.size || 'accurate';
   main.innerHTML = `<h1>Settings</h1>
-  <div class="card"><h3>1. Azure Speech (free tier)</h3>
-    <p class="muted">Scores your British pronunciation and speaks the model voice. Create a free <b>Speech service</b> with pricing tier <b>Free F0</b> in the <a href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices" target="_blank" rel="noopener">Azure portal</a>, then copy Key 1 and the Location/Region from “Keys and Endpoint”. The free tier includes 5 hours of speech scoring and half a million characters of voice a month.</p>
+  <div class="card"><h3>1. Scoring engine</h3>
+    <p class="muted">Now using: <b>${speech.engine() === 'local' ? 'on-device engine (free, no account)' : 'Azure'}</b></p>
+    <label>Engine<select id="en">
+      <option value="auto" ${eng === 'auto' ? 'selected' : ''}>Automatic: Azure if a key is saved, otherwise on-device</option>
+      <option value="local" ${eng === 'local' ? 'selected' : ''}>On-device (free, no account)</option>
+      <option value="azure" ${eng === 'azure' ? 'selected' : ''}>Azure (needs a key)</option></select></label>
+    <label>On-device model<select id="sz">
+      <option value="accurate" ${size === 'accurate' ? 'selected' : ''}>Accurate: about 320 MB + 80 MB for free speech, slower</option>
+      <option value="lite" ${size === 'lite' ? 'selected' : ''}>Lite: about 80 MB + 80 MB, faster, less precise</option></select></label>
+    <p class="muted">The on-device engine runs a phoneme recogniser in your browser. It hears which sound you actually made, so it can tell an English R from a tapped Arabic R or a French R, and TH from T or S. It was trained mostly on American-labelled English, so it accepts both British and American versions of some vowels (for example "lot" and "go") and is less strict there. Your recordings never leave the device. The models download once and then stay in the browser.</p>
+    <div class="row"><button class="btn" id="dl">${store.local().modelsReady ? 'Models downloaded ✓ (check again)' : 'Download models now'}</button><span id="dlp" class="muted"></span></div>
+    <p class="muted">Without Azure, the model voice is your device's British voice. On iPhone or iPad, add a better one in Settings › Accessibility › Spoken Content › Voices › English (UK).</p>
+  </div>
+  <div class="card"><h3>Azure Speech (optional)</h3>
+    <p class="muted">If you get an Azure key later, it adds Microsoft's scoring and natural British neural voices. Create a <b>Speech service</b> with pricing tier <b>Free F0</b> in the <a href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices" target="_blank" rel="noopener">Azure portal</a>.</p>
     <label>Key<input id="ak" type="password" autocomplete="off" value="${esc(d.azure.key)}"></label>
     <label>Region<input id="ar" placeholder="westeurope" value="${esc(d.azure.region)}"></label>
-    <label>Model voice<select id="vv">${voices.map(([v, n]) => `<option value="${v}" ${d.settings.voice === v ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label>Azure voice<select id="vv">${voices.map(([v, n]) => `<option value="${v}" ${d.settings.voice === v ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     <div class="row"><button class="btn" id="sa">Save and test voice</button></div></div>
   <div class="card"><h3>2. Sync across devices (GitHub)</h3>
-    <p class="muted">Your history is saved in <b>progress.json</b> in your private <b>accent-coach-data</b> repository. Create a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>: repository access “Only select repositories” → accent-coach-data; permissions → Contents: Read and write. Paste it on each device. Your Azure key is also saved there, so other devices only need this token.</p>
+    <p class="muted">Your history is saved in <b>progress.json</b> in your private <b>accent-coach-data</b> repository. Create a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>: repository access “Only select repositories” → accent-coach-data; permissions → Contents: Read and write. Paste it on each device. If you add an Azure key, it is saved there too, so other devices only need this token.</p>
     <label>Token<input id="gt" type="password" autocomplete="off" value="${esc(l.token || '')}"></label>
     <label>Data repository<input id="gr" value="${esc(l.repo || 'accent-coach-data')}"></label>
     <div class="row"><button class="btn" id="gs">Connect and sync</button>${l.token ? '<button class="ghost" id="gx">Disconnect this device</button>' : ''}</div></div>
   <div class="card"><h3>3. Session length</h3><label>Default minutes (minimum 5)<input id="mn" type="number" min="5" max="60" step="5" value="${d.settings.minutes || 10}"></label><div class="row"><button class="ghost" id="ms">Save</button></div></div>
   <div class="card"><h3>Your data</h3><div class="row"><button class="ghost" id="ex">Copy all progress as JSON</button></div></div>`;
+  const saveEngine = () => store.update(dd => { dd.settings.engine = $('#en').value; dd.settings.size = $('#sz').value; }).then(() => { applySettings(); });
+  $('#en').addEventListener('change', () => saveEngine().then(() => views.settings()));
+  $('#sz').addEventListener('change', () => { store.setLocal({ modelsReady: false }); saveEngine().then(() => views.settings()); });
+  $('#dl').addEventListener('click', async e => {
+    e.target.disabled = true; const pr = $('#dlp'); const files = {};
+    try {
+      await speech.preload(m => { if (m.type === 'progress') { files[m.file + m.what] = m; const l = Object.values(files).reduce((a, f) => a + f.loaded, 0), t = Object.values(files).reduce((a, f) => a + f.total, 0); pr.textContent = `${Math.round(l / 1048576)} of ${Math.round(t / 1048576)} MB`; } });
+      store.setLocal({ modelsReady: true }); pr.textContent = 'Ready. You can now record.'; e.target.textContent = 'Models downloaded ✓';
+    } catch (err) { pr.textContent = ''; toast('Download failed: ' + err.message); }
+    e.target.disabled = false;
+  });
   $('#sa').addEventListener('click', async () => {
     await store.update(dd => { dd.azure = { key: $('#ak').value.trim(), region: $('#ar').value.trim().toLowerCase().replace(/\s/g, '') }; dd.settings.voice = $('#vv').value; });
     applySettings();

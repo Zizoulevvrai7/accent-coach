@@ -1,16 +1,82 @@
 // Azure Speech: British English pronunciation assessment + British neural voices.
 // The key stays in this browser and in your private data repository; it is sent only to Azure.
 
+import { align, wordsOf } from './aligner.js';
+
 const SDK = () => window.SpeechSDK;
-let cfg = { key: '', region: '', voice: 'en-GB-SoniaNeural' };
+let cfg = { key: '', region: '', voice: 'en-GB-SoniaNeural', engine: 'auto', size: 'accurate' };
 export function configure(c) { cfg = { ...cfg, ...c }; }
-export const ready = () => !!(cfg.key && cfg.region && SDK());
+const azureOk = () => !!(cfg.key && cfg.region && SDK());
+const localOk = () => !!(window.Worker && window.MediaRecorder && (window.OfflineAudioContext || window.webkitOfflineAudioContext) && navigator.mediaDevices);
+export const engine = () => (cfg.engine === 'azure' || (cfg.engine === 'auto' && azureOk())) ? 'azure' : 'local';
+export const ready = () => engine() === 'azure' ? azureOk() : localOk();
+export const azureVoice = () => azureOk();
+
+// ---------- on-device engine ----------
+let worker = null, seq = 0; const pending = new Map(); let statusCb = null;
+function getWorker() {
+  if (worker) return worker;
+  worker = new Worker(new URL('./local-worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') { statusCb && statusCb(m); return; }
+    const p = pending.get(m.id); if (!p) return; pending.delete(m.id);
+    m.type === 'error' ? p.rej(new Error('On-device engine: ' + m.message)) : p.res(m);
+  };
+  worker.onerror = (e) => { for (const p of pending.values()) p.rej(new Error('On-device engine failed to start: ' + (e.message || 'unknown error'))); pending.clear(); worker = null; };
+  return worker;
+}
+function call(msg, transfer = [], onStatus) {
+  statusCb = onStatus || null;
+  return new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); getWorker().postMessage({ ...msg, id }, transfer); });
+}
+export function preload(onStatus) { return call({ type: 'load', size: cfg.size, asr: true }, [], onStatus); }
+
+async function to16k(blob) {
+  const C = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ac = new C(1, 16000, 16000);
+  const buf = await ac.decodeAudioData(await blob.arrayBuffer());
+  return new Float32Array(buf.getChannelData(0));
+}
+
+async function recordLocal({ reference = '', onLevel, onStatus }) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+  const rec = makeRecorder(stream);
+  const meter = levelMeter(stream, onLevel);
+  const started = performance.now();
+  const end = async () => { meter.stop(); const blob = await rec.stop(); stream.getTracks().forEach(t => t.stop()); return blob; };
+  return {
+    started,
+    async stop() {
+      await new Promise(r => setTimeout(r, 300));
+      const blob = await end();
+      const seconds = (performance.now() - started) / 1000;
+      if (!blob) throw new Error('Nothing was recorded. Check the microphone.');
+      onStatus && onStatus({ type: 'analysing' });
+      const audio = await to16k(blob);
+      const r = await call({ type: 'run', audio, size: cfg.size, needText: !reference }, [audio.buffer], onStatus);
+      const words = wordsOf(reference || r.text || '');
+      if (!words.length) throw new Error('No speech was recognised. Speak a little louder and closer to the microphone.');
+      const nb = align(r.lp, r.T, r.V, r.vocab, words);
+      if (!nb) throw new Error('No speech was recognised.');
+      return { segments: [{ text: nb.Display, nb, offset: 0 }], blob, seconds, engine: 'local' };
+    },
+    async cancel() { await end().catch(() => {}); }
+  };
+}
 
 // ---------- recording ----------
 // One microphone stream feeds both Azure and a local recorder (so you can play yourself back
 // and the app can measure pitch and loudness on your device).
-export async function record({ reference = '', onPartial, onLevel } = {}) {
-  if (!ready()) throw new Error('Add your Azure key and region in Settings first.');
+export async function record(opts = {}) {
+  if (engine() === 'local') {
+    if (!localOk()) throw new Error('This browser cannot run the on-device engine. Use Safari or Chrome, or add an Azure key in Settings.');
+    return recordLocal(opts);
+  }
+  return recordAzure(opts);
+}
+async function recordAzure({ reference = '', onPartial, onLevel } = {}) {
+  if (!azureOk()) throw new Error('Add your Azure key and region in Settings first.');
   const S = SDK();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false } });
   const rec = makeRecorder(stream);
@@ -54,7 +120,7 @@ export async function record({ reference = '', onPartial, onLevel } = {}) {
       const blob = await rec.stop();
       stream.getTracks().forEach(t => t.stop());
       if (error) throw new Error(error);
-      return { segments, blob, seconds: (performance.now() - started) / 1000 };
+      return { segments, blob, seconds: (performance.now() - started) / 1000, engine: 'azure' };
     },
     async cancel() {
       try { await new Promise((res) => reco.stopContinuousRecognitionAsync(res, res)); reco.close(); } catch {}
@@ -104,7 +170,7 @@ export async function say(text, { slow = false, voice } = {}) {
   const v = voice || cfg.voice;
   const k = v + (slow ? '|s|' : '|n|') + text;
   stopVoice();
-  if (!ready()) return browserVoice(text, slow);
+  if (!azureOk()) return browserVoice(text, slow);
   let url = cache.get(k);
   if (!url) {
     const S = SDK();
@@ -128,9 +194,11 @@ function browserVoice(text, slow) {
     if (!window.speechSynthesis) return res();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'en-GB'; u.rate = slow ? 0.6 : 1;
-    const gb = speechSynthesis.getVoices().find(v => v.lang === 'en-GB');
+    const vs = speechSynthesis.getVoices().filter(v => /en[-_]GB/i.test(v.lang));
+    const gb = vs.find(v => /enhanced|premium|natural/i.test(v.name)) || vs.find(v => /Daniel|Serena|Kate|Arthur|Sonia|Ryan|Libby/i.test(v.name)) || vs[0];
     if (gb) u.voice = gb;
     u.onend = res; u.onerror = res; speechSynthesis.speak(u);
+    setTimeout(res, 2000 + text.length * 150);
   });
 }
 

@@ -136,3 +136,5 @@ details.card summary{cursor:pointer;min-height:28px}
   .sync{margin-left:auto;max-width:150px;font-size:11px}
 }
 @media(min-width:761px){body{padding-bottom:0}.toast{bottom:24px}}
+.ph small{font-size:11px;color:var(--low)}
+[hidden]{display:none!important}
